@@ -8,6 +8,7 @@ Solana'ya basar. Liste zincire girmez; yalnızca bu kodun girdisidir. Bütün i�
 
   python diploma_nft.py bas     --klasor DIPLOMALAR --anahtar cuzdan-anahtari.txt --ag devnet
   python diploma_nft.py dogrula --klasor DIPLOMALAR --ag devnet
+  python diploma_nft.py iptal   --klasor DIPLOMA.jwt --anahtar cuzdan-anahtari.txt --ag devnet
 
 Gereken paketler: cryptography (zorunlu), truststore (Windows'ta önerilir)
   pip install cryptography truststore
@@ -91,9 +92,12 @@ def u8(n): return n.to_bytes(1, "little")
 def u32(n): return n.to_bytes(4, "little")
 def u64(n): return n.to_bytes(8, "little")
 def bstr(s: str): b = s.encode("utf-8"); return u32(len(b)) + b
+def attributes_data(attrs):
+    # Plugin::Attributes(6) { attribute_list: Vec<Attribute{key,value}> }
+    return u8(6) + u32(len(attrs)) + b"".join(bstr(k) + bstr(v) for k, v in attrs)
 def attributes_plugin(attrs):
-    # PluginAuthorityPair { plugin: Plugin::Attributes(6) { attribute_list: Vec<Attribute{key,value}> }, authority: None }
-    return u8(6) + u32(len(attrs)) + b"".join(bstr(k) + bstr(v) for k, v in attrs) + u8(0)
+    # PluginAuthorityPair { plugin: Plugin::Attributes, authority: None }
+    return attributes_data(attrs) + u8(0)
 def permanent_freeze_plugin(frozen=True):
     # PluginAuthorityPair { plugin: Plugin::PermanentFreezeDelegate(5) { frozen }, authority: None }
     return u8(5) + u8(1 if frozen else 0) + u8(0)
@@ -156,6 +160,13 @@ def asset_ix(payer: Keypair, collection: str, asset: Keypair, name, uri, attrs):
                 meta(payer.address, True, True), meta(CORE_PROGRAM), meta(CORE_PROGRAM),   # owner = payer, updateAuthority = koleksiyon
                 meta(SYSTEM_PROGRAM), meta(CORE_PROGRAM)]                                   # logWrapper yok
     return Ix(CORE_PROGRAM, accounts, create_asset_data(name, uri, [permanent_freeze_plugin(True), attributes_plugin(attrs)]))
+
+def update_attributes_ix(payer: str, collection: str, asset: str, attrs):
+    # UpdatePluginV1(6) { plugin }: özellik listesinin tamamı yeniden yazılır. Yetkili = koleksiyonun yetkilisi (payer).
+    # NFT kilitliyken de çalışır; kilit yalnızca devri engeller.
+    accounts = [meta(asset, False, True), meta(collection, False, True), meta(payer, True, True),
+                meta(CORE_PROGRAM), meta(SYSTEM_PROGRAM), meta(CORE_PROGRAM)]               # ayrı yetkili ve logWrapper yok
+    return Ix(CORE_PROGRAM, accounts, u8(6) + attributes_data(attrs))
 
 # ---------------------------------------------------------------- account parsing (verification)
 class Reader:
@@ -258,7 +269,8 @@ def decode_jwt_payload(jwt: str) -> dict:
     return json.loads(base64.urlsafe_b64decode(p[1] + "=" * (-len(p[1]) % 4)))
 
 def load_diplomas(folder: Path):
-    files = sorted(folder.rglob("*.jwt"))
+    if not folder.exists(): raise SystemExit(f"{folder} bulunamadı.")
+    files = [folder] if folder.is_file() else sorted(folder.rglob("*.jwt"))
     if not files: raise SystemExit(f"{folder} içinde .jwt uzantılı diploma dosyası bulunamadı.")
     out, seen = [], set()
     for f in files:
@@ -274,8 +286,9 @@ def load_diplomas(folder: Path):
                     "issuer": (vc.get("issuer") or {}).get("id", "") if isinstance(vc.get("issuer"), dict) else str(vc.get("issuer", ""))})
     return out
 
+GECERLI, IPTAL = "Geçerli", "İptal edildi"                          # zincirdeki "Durum" özelliğinin değerleri
 def nft_name(d, year): return f"Diploma {year} · {d['hash'][:8]}"
-def chain_attrs(d, year): return [("VC SHA-256", d["hash"]), ("Durum", "Geçerli"), ("Yıl", str(year)), ("Tür", d["type"]), ("Düzenleyen", d["issuer"][:80])]
+def chain_attrs(d, year): return [("VC SHA-256", d["hash"]), ("Durum", GECERLI), ("Yıl", str(year)), ("Tür", d["type"]), ("Düzenleyen", d["issuer"][:80])]
 
 def asset_size(name, uri, attrs):
     asset = 1 + 32 + 33 + 4 + len(name.encode()) + 4 + len(uri.encode()) + 1
@@ -379,7 +392,7 @@ def cmd_bas(a):
                 "description": f"{uni} {year} mezuniyet belgesi. Belgenin kendisi, üniversitenin imzaladığı W3C diploma VC dosyasıdır "
                                "(properties.files). Zincirde VC'nin SHA-256 özeti tutulur; NFT devredilemez.",
                 "image": img, "external_url": SITE + "/dogrula",
-                "attributes": [{"trait_type": k, "value": v} for k, v in chain_attrs(d, year)],
+                "attributes": [{"trait_type": k, "value": v} for k, v in chain_attrs(d, year) if k != "Durum"],   # durum değişebilir, IPFS değişmez
                 "properties": {"category": "image", "files": [{"uri": img, "type": "image/png"},
                                {"uri": f"{gw}{cid_files}/vc/{d['hash']}.jwt", "type": "application/vc+jwt"}]}}, ensure_ascii=False).encode(), "application/json"))
         print(f"IPFS: {len(metas)} metadata dosyası yükleniyor…")
@@ -465,12 +478,69 @@ def cmd_dogrula(a):
             if attrs.get("VC SHA-256") != d["hash"]: raise ValueError("NFT'deki özet bu dosyayla eşleşmiyor")
             if not nft["plugins"].get("PermanentFreezeDelegate", {}).get("frozen"): raise ValueError("NFT devredilemez değil")
             status = attrs.get("Durum", "?")
-            if status != "Geçerli": raise ValueError("durum: " + status)
+            if status != GECERLI: raise ValueError("durum: " + status)
             ok += 1
             if not path.is_dir() or a.ayrinti: print(f"  ✓ {d['file'].name}: {nft['name']} · {explorer(addr, net)}")
         except ValueError as e:
             print(f"  ✗ {d['file'].name}: {e} · {explorer(addr, net)}")
     print(f"\nSonuç: {ok}/{len(diplomas)} diploma koleksiyonda kayıtlı ve geçerli.")
+
+def cmd_iptal(a):
+    """Basılmış NFT'nin zincirdeki 'Durum' özelliğini değiştirir. Diploma önce sitede iptal edilir, sonra bu komut çalıştırılır."""
+    net, target = a.ag, GECERLI if a.geri_al else IPTAL
+    rpc, wallet = Rpc(a.rpc or RPC[net]), load_wallet(a.anahtar)
+    collection = a.koleksiyon or load_state(Path(a.durum or f"durum-{net}.json")).get("collection")
+    if not collection: raise SystemExit("Koleksiyon adresi yok: --koleksiyon ile verin.")
+    acc = rpc.accounts([collection])[collection]
+    if not acc: raise SystemExit(f"Koleksiyon ({collection}) zincirde bulunamadı.")
+    coll = parse_collection(acc["data"])
+    if coll["updateAuthority"] != wallet.address: raise SystemExit("Bu koleksiyonun yetkilisi bu cüzdan değil. Durumu yalnızca üniversite cüzdanı değiştirebilir.")
+    print(f"\nAğ: {net.upper()}  ·  Cüzdan: {wallet.address}\nKoleksiyon: {coll['name']} ({collection})\n")
+
+    diplomas, coll_bytes = load_diplomas(Path(a.klasor)), b58decode(collection)
+    for d in diplomas: d["address"] = asset_keypair(coll_bytes, d["hash"]).address
+    accs = rpc.accounts([d["address"] for d in diplomas])
+
+    def read(d, acc):
+        if acc is None: raise ValueError("zincirde NFT yok")
+        if acc["owner"] != CORE_PROGRAM: raise ValueError("hesap Metaplex Core'a ait değil")
+        nft = parse_asset(acc["data"]); attrs = nft["plugins"].get("Attributes", {})
+        if nft["updateAuthority"] != ("Collection", collection): raise ValueError("NFT bu koleksiyona ait değil")
+        if attrs.get("VC SHA-256") != d["hash"]: raise ValueError("NFT'deki özet bu dosyayla eşleşmiyor")
+        if "Durum" not in attrs: raise ValueError("NFT'de Durum özelliği yok")
+        return attrs
+
+    todo = []
+    for d in diplomas:
+        try: attrs = read(d, accs[d["address"]])
+        except ValueError as e: raise SystemExit(f"{d['file'].name}: {e}. Hiçbir işlem yapılmadı.")
+        s = decode_jwt_payload(d["jwt"]).get("credentialSubject", {})
+        print(f"  {s.get('name', '?')} · {(s.get('diploma') or {}).get('program', '?')} · {(s.get('diploma') or {}).get('code', '?')}")
+        print(f"    NFT {d['address']} · {attrs['Durum']} -> {target if attrs['Durum'] != target else 'değişmeyecek (zaten ' + target + ')'}")
+        if attrs["Durum"] != target:
+            d["attrs"] = [(k, target if k == "Durum" else v) for k, v in attrs.items()]; todo.append(d)
+    if not todo: print("\nDeğişecek NFT yok."); return
+
+    def build(d, bh): return sign_tx(compile_message(wallet.address, budget_ixs(a.oncelik) + [update_attributes_ix(wallet.address, collection, d["address"], d["attrs"])], bh), [wallet])
+    bh = rpc.blockhash()
+    for d in todo:                                                   # önce hepsini ücretsiz dene, hata varsa hiçbirini gönderme
+        sim = rpc.simulate(build(d, bh))
+        if sim.get("err"): raise SystemExit(f"{d['file'].name}: simülasyon başarısız, hiçbir işlem gönderilmedi: " + json.dumps(sim["err"]) + "\n" + "\n".join(sim.get("logs") or []))
+    print(f"\nSimülasyon: {len(todo)} işlem geçerli ✓")
+    if not a.evet:
+        ans = input(f"{len(todo)} NFT'nin durumu {net.upper()} ağında '{target}' olacak. Onaylıyor musunuz? (evet/hayır): ").strip().lower()
+        if ans != "evet": print("Vazgeçildi, hiçbir şey değişmedi."); return
+
+    failed = []
+    for d in todo:
+        try:
+            sig = rpc.send(build(d, rpc.blockhash())); res = wait_confirm(rpc, [sig])[sig]
+            if res != "ok": raise ValueError(res or "onaylanmadı")
+            if read(d, rpc.accounts([d["address"]])[d["address"]])["Durum"] != target: raise ValueError("işlem onaylandı ama durum değişmedi")
+            print(f"  ✓ {d['file'].name}: {target} · işlem {explorer(sig, net, 'tx')}")
+        except Exception as e: failed.append(d); print(f"  ✗ {d['file'].name}: {str(e)[:160]}")
+    print(f"\nBitti: {len(todo) - len(failed)}/{len(todo)} NFT güncellendi.")
+    if failed: raise SystemExit("Aynı komutu tekrar çalıştırırsanız yalnızca kalanlar denenir.")
 
 def main():
     p = argparse.ArgumentParser(description="Diploma Zinciri - Solana NFT koleksiyonu")
@@ -493,11 +563,19 @@ def main():
     d = sub.choices["dogrula"]
     d.add_argument("--koleksiyon", help="Koleksiyon adresi (varsayılan: durum dosyasından)")
     d.add_argument("--ayrinti", action="store_true")
+    i = sub.add_parser("iptal", help="Zincirdeki 'Durum' özelliğini 'İptal edildi' yapar")
+    i.add_argument("--klasor", required=True, help="İptal edilen diplomanın VC dosyası (.jwt) ya da bu dosyaların bulunduğu klasör")
+    i.add_argument("--anahtar", required=True, help="Üniversite cüzdanının özel anahtar dosyası (yalnızca sizde kalır)")
+    i.add_argument("--ag", choices=["devnet", "mainnet"], default="devnet")
+    i.add_argument("--koleksiyon", help="Koleksiyon adresi (varsayılan: durum dosyasından)")
+    i.add_argument("--geri-al", action="store_true", help="Deneme ya da yanlışlık için: durumu yeniden 'Geçerli' yapar")
+    i.add_argument("--durum", help="Durum dosyası (varsayılan: durum-<ag>.json)")
+    i.add_argument("--rpc", help="Özel RPC adresi (isteğe bağlı)")
+    i.add_argument("--oncelik", type=int, default=None, help="Öncelik ücreti (mikrolamport/CU). Varsayılan: devnet 0, mainnet 20000")
+    i.add_argument("--evet", action="store_true", help="Onay sorusunu atla")
     a = p.parse_args()
-    if a.cmd == "bas":
-        if a.oncelik is None: a.oncelik = 20000 if a.ag == "mainnet" else 0
-        cmd_bas(a)
-    else: cmd_dogrula(a)
+    if a.cmd in ("bas", "iptal") and a.oncelik is None: a.oncelik = 20000 if a.ag == "mainnet" else 0
+    {"bas": cmd_bas, "iptal": cmd_iptal, "dogrula": cmd_dogrula}[a.cmd](a)
 
 if __name__ == "__main__":
     try: main()

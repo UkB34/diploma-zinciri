@@ -20,6 +20,12 @@ site artık onları kullanmaz).
 simüle eder, tek onayla koleksiyonu ve NFT'leri basar. Üniversite cüzdanının anahtarı yalnızca bu kodu çalıştıran
 bilgisayarda durur; sunucuda yoktur.
 
+## İptal
+
+Diploma önce sitede iptal edilir. Cüzdan anahtarı sunucuda olmadığı için NFT'nin `Durum` özelliği siteden değişmez; yetkili
+`python diploma_nft.py iptal --klasor DIPLOMA.jwt --anahtar cuzdan-anahtari.txt --ag devnet` komutunu kendi bilgisayarında
+çalıştırır ve durum `İptal edildi` olur. Kilit ve VC özeti değişmez. Site bu durumu "Zincirde İPTAL EDİLMİŞ" olarak gösterir.
+
 ## Doğrulama
 
 NFT adresi = ed25519(SHA-256(`diploma-zinciri:asset:v1:` ‖ koleksiyon ‖ VC özeti)). Elinde diploma dosyası olan

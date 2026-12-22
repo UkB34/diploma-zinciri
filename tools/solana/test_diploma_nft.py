@@ -1,5 +1,5 @@
 # python -m unittest tools/solana/test_diploma_nft.py
-import base64, hashlib, json, sys, unittest
+import base64, builtins, contextlib, hashlib, io, json, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import diploma_nft as dz
@@ -94,5 +94,81 @@ class T(unittest.TestCase):
         finally:
             for f in tmp.iterdir(): f.unlink()
             tmp.rmdir()
+
+
+def asset_bytes(owner, coll, h, attrs):
+    asset = b"\x01" + owner.public + b"\x02" + coll.public + dz.bstr("Diploma 2026 · " + h[:8]) + dz.bstr("https://x/y.json") + b"\0"
+    freeze, att = b"\x05\x01", dz.attributes_data(attrs)
+    off_f = len(asset) + 9; off_a = off_f + 2; reg = off_a + len(att)
+    return asset + b"\x03" + dz.u64(reg) + freeze + att + b"\x04" + dz.u32(2) + b"\x05\x02" + dz.u64(off_f) + b"\x06\x02" + dz.u64(off_a) + dz.u32(0)
+
+class FakeChain:
+    """Ağa çıkmadan zinciri taklit eder: imzayı doğrular, yetkiyi denetler, UpdatePluginV1'i hesaba uygular."""
+    def __init__(self, uni, coll): self.uni, self.coll, self.acc, self.sent = uni, coll, {}, 0
+    def accounts(self, addrs): return {a: self.acc.get(a) for a in addrs}
+    def blockhash(self): return dz.b58encode(b"\7" * 32)
+    def statuses(self, sigs): return [{"err": None, "confirmationStatus": "confirmed"} for _ in sigs]
+    def run(self, tx, commit):
+        assert tx[0] == 1; sig, msg = tx[1:65], tx[65:]
+        n = msg[3]; keys = [dz.b58encode(msg[4 + 32 * i: 36 + 32 * i]) for i in range(n)]
+        Ed25519PublicKey.from_public_bytes(msg[4:36]).verify(sig, msg)
+        at = 36 + 32 * n; assert msg[at] == 1; at += 1
+        assert keys[msg[at]] == dz.CORE_PROGRAM; la = msg[at + 1]; idx = list(msg[at + 2: at + 2 + la]); at += 2 + la
+        ln = msg[at] & 0x7F; at += 1
+        if msg[at - 1] & 0x80: ln |= msg[at] << 7; at += 1
+        data = msg[at: at + ln]; assert at + ln == len(msg) and data[:2] == b"\x06\x06"
+        accounts = [keys[i] for i in idx]
+        assert accounts[1] == self.coll.address and accounts[3:] == [dz.CORE_PROGRAM, dz.SYSTEM_PROGRAM, dz.CORE_PROGRAM]
+        if accounts[2] != self.uni.address: return {"InstructionError": [0, {"Custom": 26}]}
+        r = dz.Reader(data, 2); attrs = [(r.str(), r.str()) for _ in range(r.u32())]
+        if commit: self.acc[accounts[0]]["data"] = asset_bytes(self.uni, self.coll, attrs[0][1], attrs); self.sent += 1
+    def simulate(self, tx): return {"err": self.run(tx, False), "logs": []}
+    def send(self, tx): self.run(tx, True); return dz.b58encode(tx[1:65])
+
+class Iptal(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(__file__).parent / "_tmp_iptal"; self.tmp.mkdir(exist_ok=True)
+        self.uni, self.coll = dz.Keypair(b"\1" * 32), dz.Keypair(b"\2" * 32)
+        self.chain = FakeChain(self.uni, self.coll)
+        self.chain.acc[self.coll.address] = {"owner": dz.CORE_PROGRAM, "data": b"\x05" + self.uni.public + dz.bstr("Örnek Üniversite - 2026 Mezunları") + dz.bstr("u") + dz.u32(2) + dz.u32(2)}
+        (self.tmp / "uni.txt").write_text(dz.b58encode(b"\1" * 32 + self.uni.public)); (self.tmp / "baska.txt").write_text(dz.b58encode(b"\3" * 32 + dz.Keypair(b"\3" * 32).public))
+        enc = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode(); self.adr = {}
+        for ad in ("Ada", "Can"):
+            jwt = enc({"alg": "ES256"}) + "." + enc({"type": ["VerifiableCredential", "DiplomaCredential"], "issuer": {"id": "did:web:x"}, "credentialSubject": {"name": ad, "diploma": {"program": "Test", "code": "TEST-1"}}}) + ".sig"
+            (self.tmp / f"{ad}.jwt").write_text(jwt); h = hashlib.sha256(jwt.encode()).hexdigest()
+            self.adr[ad] = dz.asset_keypair(self.coll.public, h).address
+            self.chain.acc[self.adr[ad]] = {"owner": dz.CORE_PROGRAM, "data": asset_bytes(self.uni, self.coll, h, dz.chain_attrs({"hash": h, "type": "Diploma", "issuer": "did:web:x"}, 2026))}
+        self.old = dz.Rpc, dz.time.sleep; dz.Rpc = lambda url: self.chain; dz.time.sleep = lambda s: None
+    def tearDown(self):
+        dz.Rpc, dz.time.sleep = self.old
+        for f in self.tmp.iterdir(): f.unlink()
+        self.tmp.rmdir()
+    def cli(self, *args, cevap="evet"):
+        out, old = io.StringIO(), (sys.argv, builtins.input)
+        sys.argv = ["diploma_nft.py", "iptal", "--koleksiyon", self.coll.address, *args]; builtins.input = lambda q="": cevap
+        try:
+            with contextlib.redirect_stdout(out): dz.main()
+        finally: sys.argv, builtins.input = old
+        return out.getvalue()
+    def durum(self, ad): return dz.parse_asset(self.chain.acc[self.adr[ad]]["data"])["plugins"]
+
+    def test_iptal_ve_geri_al(self):
+        once = self.chain.acc[self.adr["Ada"]]["data"]
+        out = self.cli("--klasor", str(self.tmp / "Ada.jwt"), "--anahtar", str(self.tmp / "uni.txt"))
+        self.assertIn("Ada · Test · TEST-1", out); self.assertIn("1/1 NFT güncellendi", out)
+        p = self.durum("Ada"); self.assertEqual(p["Attributes"]["Durum"], "İptal edildi"); self.assertTrue(p["PermanentFreezeDelegate"]["frozen"])
+        self.assertEqual({k: v for k, v in p["Attributes"].items() if k != "Durum"}, {k: v for k, v in dz.parse_asset(once)["plugins"]["Attributes"].items() if k != "Durum"})
+        self.assertEqual(self.durum("Can")["Attributes"]["Durum"], "Geçerli")                      # diğer diplomaya dokunulmaz
+        self.assertIn("Değişecek NFT yok", self.cli("--klasor", str(self.tmp / "Ada.jwt"), "--anahtar", str(self.tmp / "uni.txt")))
+        self.assertEqual(self.chain.sent, 1)
+        self.cli("--klasor", str(self.tmp / "Ada.jwt"), "--anahtar", str(self.tmp / "uni.txt"), "--geri-al")
+        self.assertEqual(self.chain.acc[self.adr["Ada"]]["data"], once)
+    def test_onay_verilmezse_gonderilmez(self):
+        self.assertIn("Vazgeçildi", self.cli("--klasor", str(self.tmp), "--anahtar", str(self.tmp / "uni.txt"), cevap="hayır")); self.assertEqual(self.chain.sent, 0)
+    def test_baska_cuzdan_ve_basilmamis_diploma(self):
+        with self.assertRaisesRegex(SystemExit, "yetkilisi bu cüzdan değil"): self.cli("--klasor", str(self.tmp / "Ada.jwt"), "--anahtar", str(self.tmp / "baska.txt"))
+        self.chain.acc[self.adr["Can"]] = None
+        with self.assertRaisesRegex(SystemExit, "zincirde NFT yok. Hiçbir işlem yapılmadı"): self.cli("--klasor", str(self.tmp), "--anahtar", str(self.tmp / "uni.txt"))
+        self.assertEqual(self.chain.sent, 0)
 
 if __name__ == "__main__": unittest.main()
