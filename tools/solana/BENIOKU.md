@@ -77,7 +77,20 @@ Her dosya için NFT adresi hesaplanır ve zincirden okunur. Şunlar kontrol edil
 içindeki özet dosyayla eşleşiyor mu, devredilemez mi, durumu geçerli mi. Bir dosyada tek harf değiştirirseniz
 özeti değişir ve NFT bulunamaz.
 
-## 6. Ana ağ (gerçek para)
+## 6. İptal
+
+Diploma önce sitede iptal edilir (merkez hesabı, gerekçeyle). Sonra zincirdeki durum bu komutla güncellenir:
+
+```
+python diploma_nft.py iptal --klasor DIPLOMALAR\temsili\Temsili-Diploma-0100.diploma.vc.jwt --anahtar cuzdan-anahtari.txt --ag devnet
+```
+
+Kod NFT'yi bulur, hangi diplomanın değişeceğini gösterir, işlemi ücretsiz simüle eder ve "evet" yazmanızı bekler. NFT'nin
+`Durum` özelliği `İptal edildi` olur; kilit, özet ve diğer özellikler aynı kalır. Durumu yalnızca üniversite cüzdanı
+değiştirebilir ve her değişiklik zincirin işlem geçmişinde görünür. Deneme ya da yanlışlık için `--geri-al` eklenirse durum
+yeniden `Geçerli` olur. IPFS'teki metadata dosyası değiştirilemediği için yeni basımlarda oraya durum yazılmaz.
+
+## 7. Ana ağ (gerçek para)
 
 Sadece gerçek diplomaları içeren bir klasörle:
 
